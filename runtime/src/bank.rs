@@ -4902,6 +4902,35 @@ impl Bank {
         accounts: impl StorableAccounts<'a>,
         thread_pool_for_loading_accounts: Option<&ThreadPool>,
     ) {
+        self.store_accounts_inner(
+            accounts,
+            accounts_lt_hash::PrevAccounts::Load(thread_pool_for_loading_accounts),
+        );
+    }
+
+    // Store `accounts` using preloaded previous account versions for accounts lt hashing.
+    //
+    // - Callers must ensure there are no duplicates in `accounts`.
+    // - `prev_accounts.len()` must equal `accounts.len()`.
+    // - Each `prev_accounts[i]` must equal the current `accounts_db` version of
+    //   `accounts.pubkey(i)` (or a zero-lamport account if absent), with no
+    //   intervening writes to that account.
+    pub(in crate::bank) fn store_accounts_with_prev_accounts<'a>(
+        &self,
+        accounts: impl StorableAccounts<'a>,
+        prev_accounts: Vec<AccountSharedData>,
+    ) {
+        self.store_accounts_inner(
+            accounts,
+            accounts_lt_hash::PrevAccounts::Preloaded(prev_accounts),
+        );
+    }
+
+    fn store_accounts_inner<'a>(
+        &self,
+        accounts: impl StorableAccounts<'a>,
+        prev_accounts: accounts_lt_hash::PrevAccounts<'_>,
+    ) {
         assert!(!self.freeze_started());
         let mut m = Measure::start("stakes_cache.check_and_store");
         let new_warmup_cooldown_rate_epoch = self.new_warmup_cooldown_rate_epoch();
@@ -4923,7 +4952,7 @@ impl Bank {
                 )
             })
         });
-        self.store_accounts_without_stakes_cache(accounts, thread_pool_for_loading_accounts);
+        self.store_accounts_without_stakes_cache(accounts, prev_accounts);
         m.stop();
         self.rc
             .accounts
@@ -4934,25 +4963,23 @@ impl Bank {
     }
 
     fn store_account_without_stakes_cache(&self, pubkey: &Pubkey, account: &AccountSharedData) {
-        self.store_accounts_without_stakes_cache((self.slot(), &[(pubkey, account)][..]), None)
+        self.store_accounts_without_stakes_cache(
+            (self.slot(), &[(pubkey, account)][..]),
+            accounts_lt_hash::PrevAccounts::Load(None),
+        )
     }
 
     // Store `accounts`, without updating the stakes cache.
     //
     // - Callers must ensure there are no duplicates in `accounts`.
-    // - `thread_pool_for_loading_accounts` is used for accounts lt hashing,
-    //   to load the previous version of accounts in parallel.
     fn store_accounts_without_stakes_cache<'a>(
         &self,
         accounts: impl StorableAccounts<'a>,
-        thread_pool_for_loading_accounts: Option<&ThreadPool>,
+        prev_accounts: accounts_lt_hash::PrevAccounts<'_>,
     ) {
         assert!(!self.freeze_started());
         self.update_bank_hash_stats(&accounts);
-        self.enqueue_off_chain_accounts_lt_hash_updates(
-            &accounts,
-            thread_pool_for_loading_accounts,
-        );
+        self.enqueue_off_chain_accounts_lt_hash_updates_inner(&accounts, prev_accounts);
         self.rc
             .accounts
             .store_accounts(accounts, self.bank_id(), None, &self.ancestors);

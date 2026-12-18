@@ -607,7 +607,7 @@ impl Bank {
             .rent_collector
             .rent
             .minimum_balance(stake_account.data_len());
-        let stake = *stake_account.stake();
+        let stake = stake_account.stake();
 
         let Some(vote_account) = distribution_epoch_vote_accounts.get(&vote_pubkey) else {
             debug!("could not find vote account {vote_pubkey} in cache");
@@ -749,7 +749,7 @@ impl Bank {
                 .filter_map(|((stake_pubkey, stake_account), reward_ref)| {
                     if remove_inactive_stakes
                         && is_delegation_inert(
-                            stake_account.delegation(),
+                            &stake_account.delegation(),
                             rewarded_epoch,
                             stake_history,
                             new_warmup_cooldown_rate_epoch,
@@ -761,7 +761,7 @@ impl Bank {
                     let block_reward = if block_revenue_sharing {
                         calculate_block_reward(
                             rewarded_epoch,
-                            stake_account.delegation(),
+                            &stake_account.delegation(),
                             stake_history,
                             cached_vote_accounts.distribution_epoch_vote_accounts,
                             reward_epoch_delegated_stakes,
@@ -805,7 +805,7 @@ impl Bank {
                         }
                         (_, None) => {
                             // Create a zero entry for distribution
-                            let stake = *stake_account.stake();
+                            let stake = stake_account.stake();
                             let stake_reward = 0;
                             (
                                 Some(PartitionedStakeReward {

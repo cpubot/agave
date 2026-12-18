@@ -137,8 +137,7 @@ impl StakesCache {
             };
         } else if stake_program::check_id(owner) {
             if account.data().starts_with(&STAKE_STATE_STAKE_TAG)
-                && let Ok(stake_account) =
-                    StakeAccount::try_from(stakes_cache_account_shared_data(account))
+                && let Ok(stake_account) = StakeAccount::try_from_account(account)
             {
                 let mut stakes = self.0.write().unwrap();
                 stakes.upsert_stake_delegation(
@@ -184,10 +183,9 @@ impl StakesCache {
 }
 
 /// The generic type T is either Stake or StakeAccount.
-/// Banks cache [`Stakes<StakeAccount>`] which includes the entire stake
-/// account and StakeStateV2 deserialized from the account. Doing so, will remove
-/// the need to load the stake account from accounts-db when working with
-/// stake-delegations.
+/// Banks cache [`Stakes<StakeAccount>`] which stores the compact fields
+/// (`Stake`, lamports, and data length) needed for epoch boundary and reward
+/// calculations without retaining the full `AccountSharedData` or `Meta`.
 #[derive(Default, Clone, PartialEq, Debug)]
 #[cfg_attr(
     feature = "dev-context-only-utils",
@@ -294,8 +292,7 @@ impl Stakes<StakeAccount> {
                     vote_accounts.insert(*pubkey, (0, vote_account));
                 }
             } else if stake_program::check_id(account.owner())
-                && let Ok(stake_account) =
-                    StakeAccount::try_from(create_account_shared_data(account))
+                && let Ok(stake_account) = StakeAccount::try_from_account(account)
             {
                 let delegation = stake_account.delegation();
                 let stake = delegation.stake_v2(epoch, &stake_history, new_rate_activation_epoch);
@@ -557,7 +554,7 @@ impl Stakes<StakeAccount> {
 
                 // Inactive this epoch.
                 let is_inactive_now = is_delegation_inert(
-                    delegation,
+                    &delegation,
                     self.epoch,
                     &self.stake_history,
                     new_rate_activation_epoch,
@@ -568,7 +565,7 @@ impl Stakes<StakeAccount> {
                 is_inactive_now
                     && (!in_epoch_rewards_period
                         || is_delegation_inert(
-                            delegation,
+                            &delegation,
                             self.epoch.saturating_sub(1),
                             &self.stake_history,
                             new_rate_activation_epoch,
@@ -671,7 +668,7 @@ impl Stakes<StakeAccount> {
         {
             let may_be_awaiting_rewards = in_epoch_rewards_period
                 && !is_delegation_inert(
-                    delegation,
+                    &delegation,
                     self.epoch.saturating_sub(1),
                     &self.stake_history,
                     new_rate_activation_epoch,
@@ -779,10 +776,10 @@ macro_rules! impl_stake_format_conversion {
 }
 
 #[cfg(feature = "dev-context-only-utils")]
-impl_stake_format_conversion!(StakeAccount, Delegation, |sa| *sa.delegation());
+impl_stake_format_conversion!(StakeAccount, Delegation, |sa| sa.delegation());
 
 #[cfg(feature = "dev-context-only-utils")]
-impl_stake_format_conversion!(StakeAccount, Stake, |sa| *sa.stake());
+impl_stake_format_conversion!(StakeAccount, Stake, |sa| sa.stake());
 
 #[cfg(feature = "dev-context-only-utils")]
 impl_stake_format_conversion!(Stake, Delegation, |stake| stake.delegation);
@@ -1686,7 +1683,7 @@ pub(crate) mod tests {
             0,
             StakeHistoryEntry::with_effective_and_activating(1000, 1000),
         );
-        let delegation = *StakeAccount::try_from(stake_account).unwrap().delegation();
+        let delegation = StakeAccount::try_from(stake_account).unwrap().delegation();
         let load = |new_rate_activation_epoch| {
             let pubkeys_by_owner = [
                 (stake::program::id(), vec![stake_pubkey]),

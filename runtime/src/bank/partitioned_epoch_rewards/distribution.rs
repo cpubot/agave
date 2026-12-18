@@ -9,9 +9,9 @@ use {
             partitioned_epoch_rewards::EpochRewardPhase,
         },
         reward_info::RewardInfo,
-        stake_account::StakeAccount,
     },
     log::error,
+    rayon::prelude::*,
     serde::{Deserialize, Serialize},
     solana_account::{
         AccountSharedData, ReadableAccount, WritableAccount, state_traits::StateMutWincode as _,
@@ -19,11 +19,13 @@ use {
     solana_accounts_db::stake_rewards::{StakeReward, StakeRewardInfo},
     solana_clock::Epoch,
     solana_measure::measure_us,
-    solana_pubkey::Pubkey,
     solana_rent::Rent,
     solana_reward_info::RewardType,
     solana_stake_history::StakeHistory,
-    solana_stake_interface::state::{Delegation, StakeStateV2},
+    solana_stake_interface::{
+        program as stake_program,
+        state::{Delegation, StakeStateV2},
+    },
     std::sync::{Arc, atomic::Ordering::Relaxed},
     thiserror::Error,
 };
@@ -32,6 +34,12 @@ use {
 enum DistributionError {
     #[error("stake account not found")]
     AccountNotFound,
+
+    #[error("stake account has invalid owner")]
+    InvalidOwner,
+
+    #[error("stake account has invalid state")]
+    InvalidState,
 
     #[error("rewards arithmetic overflowed")]
     ArithmeticOverflow,
@@ -255,26 +263,31 @@ impl Bank {
     }
 
     fn build_updated_stake_reward(
+        &self,
         distribution_epoch: u64,
         stake_history: &StakeHistory,
         new_warmup_cooldown_rate_epoch: Option<Epoch>,
-        stakes_cache_accounts: &imbl::HashMap<Pubkey, StakeAccount<Delegation>>,
         partitioned_stake_reward: &PartitionedStakeReward,
         rent: &Rent,
-    ) -> Result<StakeReward, DistributionError> {
-        let stake_account = stakes_cache_accounts
-            .get(&partitioned_stake_reward.stake_pubkey)
-            .ok_or(DistributionError::AccountNotFound)?
-            .clone();
-
-        let (mut account, stake_state): (AccountSharedData, StakeStateV2) = stake_account.into();
-        let StakeStateV2::Stake(meta, _, flags) = stake_state else {
-            // StakesCache only stores accounts where StakeStateV2::delegation().is_some()
-            unreachable!(
-                "StakesCache entry {:?} failed StakeStateV2 deserialization",
-                partitioned_stake_reward.stake_pubkey
+    ) -> Result<(AccountSharedData, StakeReward), DistributionError> {
+        let (prev_account, _slot) = self
+            .rc
+            .accounts
+            .load_do_not_populate_read_cache(
+                &self.ancestors,
+                &partitioned_stake_reward.stake_pubkey,
             )
+            .ok_or(DistributionError::AccountNotFound)?;
+        if !stake_program::check_id(prev_account.owner()) {
+            return Err(DistributionError::InvalidOwner);
+        }
+        let StakeStateV2::Stake(meta, mut updated_stake, flags) = prev_account
+            .state()
+            .map_err(|_| DistributionError::InvalidState)?
+        else {
+            return Err(DistributionError::InvalidState);
         };
+        let mut account = prev_account.clone();
         account
             .checked_add_lamports(partitioned_stake_reward.inflation.stake_reward)
             .map_err(|_| DistributionError::ArithmeticOverflow)?;
@@ -282,25 +295,34 @@ impl Bank {
             .checked_add_lamports(partitioned_stake_reward.block_reward)
             .map_err(|_| DistributionError::ArithmeticOverflow)?;
 
-        let mut new_stake = partitioned_stake_reward.inflation.stake;
+        // Update live Stake fields from the calculated reward while preserving
+        // any non-default reserved bytes in `Delegation` from the on-chain account.
+        let calculated_stake = partitioned_stake_reward.inflation.stake;
+        updated_stake.delegation.voter_pubkey = calculated_stake.delegation.voter_pubkey;
+        updated_stake.delegation.stake = calculated_stake.delegation.stake;
+        updated_stake.delegation.activation_epoch = calculated_stake.delegation.activation_epoch;
+        updated_stake.delegation.deactivation_epoch =
+            calculated_stake.delegation.deactivation_epoch;
+        updated_stake.credits_observed = calculated_stake.credits_observed;
+
         let minimum_balance = rent.minimum_balance(account.data().len());
         // The rewarded epoch is right before the distribution epoch
         let rewarded_epoch = distribution_epoch.saturating_sub(1);
         // The entry in `partitioned_stake_reward` contains the rewards,
         // calculated during the calculation phase
-        let delegation_with_rewards = new_stake.delegation.stake;
+        let delegation_with_rewards = updated_stake.delegation.stake;
         adjust_delegation_for_rent(
-            &mut new_stake.delegation,
+            &mut updated_stake.delegation,
             rewarded_epoch,
             delegation_with_rewards,
             account.lamports(),
             minimum_balance,
         );
         account
-            .set_state(&StakeStateV2::Stake(meta, new_stake, flags))
+            .set_state(&StakeStateV2::Stake(meta, updated_stake, flags))
             .map_err(|_| DistributionError::UnableToSetState)?;
 
-        let stake_at_distribution_epoch = new_stake.delegation.stake_v2(
+        let stake_at_distribution_epoch = updated_stake.delegation.stake_v2(
             distribution_epoch,
             stake_history,
             new_warmup_cooldown_rate_epoch,
@@ -310,17 +332,21 @@ impl Bank {
         } else {
             RewardType::Staking
         };
-        Ok(StakeReward {
-            stake_pubkey: partitioned_stake_reward.stake_pubkey,
-            stake_reward_info: StakeRewardInfo {
-                reward_type,
-                lamports: i64::try_from(partitioned_stake_reward.inflation.stake_reward).unwrap(),
-                post_balance: account.lamports(),
-                commission_bps: partitioned_stake_reward.inflation.commission_bps,
+        Ok((
+            prev_account,
+            StakeReward {
+                stake_pubkey: partitioned_stake_reward.stake_pubkey,
+                stake_reward_info: StakeRewardInfo {
+                    reward_type,
+                    lamports: i64::try_from(partitioned_stake_reward.inflation.stake_reward)
+                        .unwrap(),
+                    post_balance: account.lamports(),
+                    commission_bps: partitioned_stake_reward.inflation.commission_bps,
+                },
+                stake_account: account,
+                block_reward_lamports: partitioned_stake_reward.block_reward,
             },
-            stake_account: account,
-            block_reward_lamports: partitioned_stake_reward.block_reward,
-        })
+        ))
     }
 
     /// Store stake rewards in partition
@@ -337,10 +363,16 @@ impl Bank {
         partition_rewards: &StartBlockHeightAndPartitionedRewards,
         partition_index: u64,
     ) -> DistributionResults {
-        let mut stake_reward_lamports_minted = 0;
-        let mut stake_reward_lamports_burned = 0;
-        let mut block_reward_lamports_distributed = 0;
-        let mut block_reward_lamports_burned = 0;
+        const MIN_PARTITION_PAR_CHUNK_LEN: usize = 16;
+        #[derive(Default)]
+        struct PartitionTotals {
+            stake_reward_lamports_minted: u64,
+            stake_reward_lamports_burned: u64,
+            block_reward_lamports_distributed: u64,
+            block_reward_lamports_burned: u64,
+            error_indices: Vec<usize>,
+        }
+
         let indices = partition_rewards
             .partition_indices
             .get(partition_index as usize)
@@ -350,65 +382,130 @@ impl Bank {
                     partition_rewards.partition_indices.len()
                 )
             });
-        let mut updated_stake_rewards = Vec::with_capacity(indices.len());
-        let stakes_cache = self.stakes_cache.stakes();
-        let stakes_cache_accounts = stakes_cache.stake_delegations();
-        let stake_history = stakes_cache.history();
-        let new_warmup_cooldown_rate_epoch = self.new_warmup_cooldown_rate_epoch();
-        let rent = &self.rent_collector.rent;
-        for index in indices {
-            let partitioned_stake_reward = partition_rewards
-                .all_stake_rewards
-                .get(*index)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "partition reward out of bound: {index} >= {}",
-                        partition_rewards.all_stake_rewards.total_len()
+        let len = indices.len();
+        let mut prev_accounts = Vec::with_capacity(len);
+        let mut updated_stake_rewards = Vec::with_capacity(len);
+        let mut totals = PartitionTotals::default();
+        if len > 0 {
+            let stake_history = self.stakes_cache.stakes().history().clone();
+            let new_warmup_cooldown_rate_epoch = self.new_warmup_cooldown_rate_epoch();
+            let rent = &self.rent_collector.rent;
+            // Load previous stake accounts from accounts-db and build updated accounts
+            // directly into the output buffers in parallel. The loaded previous accounts
+            // are reused for accounts lt hashing so they are not loaded twice.
+            totals = crate::bank::rewards_calculation_thread_pool().install(|| {
+                indices
+                    .par_iter()
+                    .enumerate()
+                    .zip(&mut prev_accounts.spare_capacity_mut()[..len])
+                    .zip(&mut updated_stake_rewards.spare_capacity_mut()[..len])
+                    .with_min_len(MIN_PARTITION_PAR_CHUNK_LEN)
+                    .fold(
+                        PartitionTotals::default,
+                        |mut acc, (((slot_idx, &index), prev_slot), reward_slot)| {
+                            let partitioned_stake_reward = partition_rewards
+                                .all_stake_rewards
+                                .get(index)
+                                .unwrap_or_else(|| {
+                                    panic!(
+                                        "partition reward out of bound: {index} >= {}",
+                                        partition_rewards.all_stake_rewards.total_len()
+                                    )
+                                })
+                                .as_ref()
+                                .unwrap_or_else(|| {
+                                    panic!("partition reward {index} is empty");
+                                });
+                            let stake_pubkey = partitioned_stake_reward.stake_pubkey;
+                            let stake_reward_amount =
+                                partitioned_stake_reward.inflation.stake_reward;
+                            let block_reward_amount = partitioned_stake_reward.block_reward;
+                            match self.build_updated_stake_reward(
+                                self.epoch,
+                                &stake_history,
+                                new_warmup_cooldown_rate_epoch,
+                                partitioned_stake_reward,
+                                rent,
+                            ) {
+                                Ok((prev_account, stake_reward)) => {
+                                    prev_slot.write(prev_account);
+                                    reward_slot.write(stake_reward);
+                                    acc.stake_reward_lamports_minted += stake_reward_amount;
+                                    acc.block_reward_lamports_distributed += block_reward_amount;
+                                }
+                                Err(err) => {
+                                    error!(
+                                        "bank::distribution::store_stake_accounts_in_partition() \
+                                         failed for {stake_pubkey}, {stake_reward_amount} lamports \
+                                         burned: {err:?}"
+                                    );
+                                    acc.stake_reward_lamports_burned += stake_reward_amount;
+                                    acc.block_reward_lamports_burned += block_reward_amount;
+                                    acc.error_indices.push(slot_idx);
+                                }
+                            }
+                            acc
+                        },
                     )
-                })
-                .as_ref()
-                .unwrap_or_else(|| {
-                    panic!("partition reward {index} is empty");
-                });
-            let stake_pubkey = partitioned_stake_reward.stake_pubkey;
-            let stake_reward_amount = partitioned_stake_reward.inflation.stake_reward;
-            let block_reward_amount = partitioned_stake_reward.block_reward;
-
-            match Self::build_updated_stake_reward(
-                self.epoch,
-                stake_history,
-                new_warmup_cooldown_rate_epoch,
-                stakes_cache_accounts,
-                partitioned_stake_reward,
-                rent,
-            ) {
-                Ok(stake_reward) => {
-                    stake_reward_lamports_minted += stake_reward_amount;
-                    block_reward_lamports_distributed += block_reward_amount;
-                    updated_stake_rewards.push(stake_reward);
+                    .reduce(PartitionTotals::default, |mut a, mut b| {
+                        a.stake_reward_lamports_minted += b.stake_reward_lamports_minted;
+                        a.stake_reward_lamports_burned += b.stake_reward_lamports_burned;
+                        a.block_reward_lamports_distributed += b.block_reward_lamports_distributed;
+                        a.block_reward_lamports_burned += b.block_reward_lamports_burned;
+                        if a.error_indices.len() < b.error_indices.len() {
+                            std::mem::swap(&mut a.error_indices, &mut b.error_indices);
+                        }
+                        a.error_indices.extend(b.error_indices);
+                        a
+                    })
+            });
+            if totals.error_indices.is_empty() {
+                // SAFETY: Every slot in `0..len` was initialized because `error_indices` is empty.
+                unsafe {
+                    prev_accounts.set_len(len);
+                    updated_stake_rewards.set_len(len);
                 }
-                Err(err) => {
-                    error!(
-                        "bank::distribution::store_stake_accounts_in_partition() failed for \
-                         {stake_pubkey}, {stake_reward_amount} lamports burned: {err:?}"
-                    );
-                    stake_reward_lamports_burned += stake_reward_amount;
-                    block_reward_lamports_burned += block_reward_amount;
+            } else {
+                totals.error_indices.sort_unstable();
+                let prev_spare = prev_accounts.spare_capacity_mut();
+                let reward_spare = updated_stake_rewards.spare_capacity_mut();
+                let mut write_idx = 0;
+                let mut err_pos = 0;
+                for read_idx in 0..len {
+                    if totals.error_indices.get(err_pos) == Some(&read_idx) {
+                        err_pos += 1;
+                        continue;
+                    }
+                    if write_idx != read_idx {
+                        // SAFETY: `read_idx` is not in `error_indices` so it was initialized,
+                        // and `write_idx < read_idx` is either uninitialized or already moved.
+                        unsafe {
+                            prev_spare[write_idx]
+                                .write(prev_spare[read_idx].assume_init_read());
+                            reward_spare[write_idx]
+                                .write(reward_spare[read_idx].assume_init_read());
+                        }
+                    }
+                    write_idx += 1;
+                }
+                debug_assert_eq!(err_pos, totals.error_indices.len());
+                debug_assert_eq!(write_idx + totals.error_indices.len(), len);
+                // SAFETY: Exactly `0..write_idx` are now initialized.
+                unsafe {
+                    prev_accounts.set_len(write_idx);
+                    updated_stake_rewards.set_len(write_idx);
                 }
             }
         }
-        drop(stakes_cache);
-        self.store_accounts(
+        self.store_accounts_with_prev_accounts(
             (self.slot(), &updated_stake_rewards[..]),
-            // Reuse the rewards calculation thread pool to parallelize
-            // loading the previous versions of the stake accounts.
-            Some(crate::bank::rewards_calculation_thread_pool()),
+            prev_accounts,
         );
         DistributionResults {
-            stake_reward_lamports_minted,
-            stake_reward_lamports_burned,
-            block_reward_lamports_distributed,
-            block_reward_lamports_burned,
+            stake_reward_lamports_minted: totals.stake_reward_lamports_minted,
+            stake_reward_lamports_burned: totals.stake_reward_lamports_burned,
+            block_reward_lamports_distributed: totals.block_reward_lamports_distributed,
+            block_reward_lamports_burned: totals.block_reward_lamports_burned,
             updated_stake_rewards,
         }
     }
@@ -440,6 +537,7 @@ mod tests {
         solana_epoch_schedule::EpochSchedule,
         solana_hash::Hash,
         solana_native_token::LAMPORTS_PER_SOL,
+        solana_pubkey::Pubkey,
         solana_reward_info::RewardType,
         solana_stake_history::StakeHistoryEntry,
         solana_stake_interface::{
@@ -812,21 +910,81 @@ mod tests {
             },
             block_reward,
         };
-        let stakes_cache = bank.stakes_cache.stakes();
-        let stakes_cache_accounts = stakes_cache.stake_delegations();
         assert_eq!(
-            Bank::build_updated_stake_reward(
+            bank.build_updated_stake_reward(
                 distribution_epoch,
                 &stake_history,
                 new_warmup_cooldown_rate_epoch,
-                stakes_cache_accounts,
                 &partitioned_stake_reward,
                 &rent,
             )
             .unwrap_err(),
             DistributionError::AccountNotFound
         );
-        drop(stakes_cache);
+
+        let wrong_owner_account = Pubkey::new_unique();
+        bank.store_account(
+            &wrong_owner_account,
+            &AccountSharedData::new_data_with_space(
+                rent_exempt_reserve,
+                &StakeStateV2::Stake(Meta::default(), new_stake, StakeFlags::default()),
+                StakeStateV2::size_of(),
+                &Pubkey::new_unique(),
+            )
+            .unwrap(),
+        );
+        let partitioned_stake_reward = PartitionedStakeReward {
+            stake_pubkey: wrong_owner_account,
+            inflation: InflationReward {
+                stake: new_stake,
+                stake_reward,
+                commission_bps: Some(commission_bps),
+            },
+            block_reward,
+        };
+        assert_eq!(
+            bank.build_updated_stake_reward(
+                distribution_epoch,
+                &stake_history,
+                new_warmup_cooldown_rate_epoch,
+                &partitioned_stake_reward,
+                &rent,
+            )
+            .unwrap_err(),
+            DistributionError::InvalidOwner
+        );
+
+        let uninitialized_stake_account = Pubkey::new_unique();
+        bank.store_account(
+            &uninitialized_stake_account,
+            &AccountSharedData::new_data_with_space(
+                rent_exempt_reserve,
+                &StakeStateV2::Uninitialized,
+                StakeStateV2::size_of(),
+                &solana_stake_interface::program::id(),
+            )
+            .unwrap(),
+        );
+        let partitioned_stake_reward = PartitionedStakeReward {
+            stake_pubkey: uninitialized_stake_account,
+            inflation: InflationReward {
+                stake: new_stake,
+                stake_reward,
+                commission_bps: Some(commission_bps),
+            },
+            block_reward,
+        };
+        assert_eq!(
+            bank.build_updated_stake_reward(
+                distribution_epoch,
+                &stake_history,
+                new_warmup_cooldown_rate_epoch,
+                &partitioned_stake_reward,
+                &rent,
+            )
+            .unwrap_err(),
+            DistributionError::InvalidState
+        );
 
         let overflowing_account = Pubkey::new_unique();
         let stake_account = AccountSharedData::new_data_with_space(
@@ -846,21 +1004,17 @@ mod tests {
             },
             block_reward,
         };
-        let stakes_cache = bank.stakes_cache.stakes();
-        let stakes_cache_accounts = stakes_cache.stake_delegations();
         assert_eq!(
-            Bank::build_updated_stake_reward(
+            bank.build_updated_stake_reward(
                 distribution_epoch,
                 &stake_history,
                 new_warmup_cooldown_rate_epoch,
-                stakes_cache_accounts,
                 &partitioned_stake_reward,
                 &rent,
             )
             .unwrap_err(),
             DistributionError::ArithmeticOverflow
         );
-        drop(stakes_cache);
 
         let successful_account = Pubkey::new_unique();
         let starting_stake = new_stake.delegation.stake - stake_reward;
@@ -890,8 +1044,6 @@ mod tests {
             },
             block_reward,
         };
-        let stakes_cache = bank.stakes_cache.stakes();
-        let stakes_cache_accounts = stakes_cache.stake_delegations();
         let expected_lamports = starting_lamports + stake_reward + block_reward;
         let expected_stake_account = AccountSharedData::new_data_with_space(
             expected_lamports,
@@ -913,18 +1065,16 @@ mod tests {
             block_reward_lamports: block_reward,
         };
         assert_eq!(
-            Bank::build_updated_stake_reward(
+            bank.build_updated_stake_reward(
                 distribution_epoch,
                 &stake_history,
                 new_warmup_cooldown_rate_epoch,
-                stakes_cache_accounts,
                 &partitioned_stake_reward,
                 &rent,
             )
             .unwrap(),
-            expected_stake_reward
+            (stake_account, expected_stake_reward)
         );
-        drop(stakes_cache);
 
         let deactivating_account = Pubkey::new_unique();
         let deactivating_stake = Stake {
@@ -964,8 +1114,6 @@ mod tests {
             },
             block_reward: 0,
         };
-        let stakes_cache = bank.stakes_cache.stakes();
-        let stakes_cache_accounts = stakes_cache.stake_delegations();
         let expected_lamports = starting_lamports + stake_reward;
         let expected_stake_account = AccountSharedData::new_data_with_space(
             expected_lamports,
@@ -987,18 +1135,123 @@ mod tests {
             block_reward_lamports: 0,
         };
         assert_eq!(
-            Bank::build_updated_stake_reward(
+            bank.build_updated_stake_reward(
                 distribution_epoch,
                 &stake_history,
                 new_warmup_cooldown_rate_epoch,
-                stakes_cache_accounts,
                 &partitioned_stake_reward,
                 &rent,
             )
             .unwrap(),
-            expected_stake_reward
+            (stake_account, expected_stake_reward)
         );
-        drop(stakes_cache);
+
+        // Zero-lamport stake account is treated as AccountNotFound.
+        let zero_lamport_account = Pubkey::new_unique();
+        bank.store_account(
+            &zero_lamport_account,
+            &AccountSharedData::new_data_with_space(
+                0,
+                &StakeStateV2::Stake(Meta::default(), other_stake, StakeFlags::default()),
+                StakeStateV2::size_of(),
+                &solana_stake_interface::program::id(),
+            )
+            .unwrap(),
+        );
+        let partitioned_stake_reward = PartitionedStakeReward {
+            stake_pubkey: zero_lamport_account,
+            inflation: InflationReward {
+                stake: new_stake,
+                stake_reward,
+                commission_bps: Some(commission_bps),
+            },
+            block_reward,
+        };
+        assert_eq!(
+            bank.build_updated_stake_reward(
+                distribution_epoch,
+                &stake_history,
+                new_warmup_cooldown_rate_epoch,
+                &partitioned_stake_reward,
+                &rent,
+            )
+            .unwrap_err(),
+            DistributionError::AccountNotFound
+        );
+
+        // Non-default Meta, StakeFlags, and trailing bytes are preserved in the
+        // updated account while `prev_account` remains unmodified.
+        let custom_account_pubkey = Pubkey::new_unique();
+        #[allow(deprecated)]
+        let custom_meta = Meta {
+            rent_exempt_reserve: rent_exempt_reserve + 123,
+            authorized: solana_stake_interface::state::Authorized {
+                staker: Pubkey::new_unique(),
+                withdrawer: Pubkey::new_unique(),
+            },
+            lockup: solana_stake_interface::state::Lockup {
+                unix_timestamp: 999_999,
+                epoch: 7,
+                custodian: Pubkey::new_unique(),
+            },
+        };
+        #[allow(deprecated)]
+        let custom_flags = StakeFlags::MUST_FULLY_ACTIVATE_BEFORE_DEACTIVATION_IS_PERMITTED;
+        let extra_len = StakeStateV2::size_of() + 16;
+        let custom_starting_lamports =
+            rent.minimum_balance(extra_len) + new_stake.delegation.stake - stake_reward;
+        let custom_starting_stake = Stake {
+            delegation: Delegation {
+                voter_pubkey,
+                stake: new_stake.delegation.stake - stake_reward,
+                ..Delegation::default()
+            },
+            credits_observed: 11,
+        };
+        let mut custom_account = AccountSharedData::new_data_with_space(
+            custom_starting_lamports,
+            &StakeStateV2::Stake(custom_meta, custom_starting_stake, custom_flags),
+            extra_len,
+            &solana_stake_interface::program::id(),
+        )
+        .unwrap();
+        let trailing_bytes = [0xAB; 16];
+        custom_account.data_as_mut_slice()[StakeStateV2::size_of()..]
+            .copy_from_slice(&trailing_bytes);
+        bank.store_account(&custom_account_pubkey, &custom_account);
+
+        let partitioned_stake_reward = PartitionedStakeReward {
+            stake_pubkey: custom_account_pubkey,
+            inflation: InflationReward {
+                stake: new_stake,
+                stake_reward,
+                commission_bps: Some(commission_bps),
+            },
+            block_reward,
+        };
+        let (returned_prev, returned_reward) = bank
+            .build_updated_stake_reward(
+                distribution_epoch,
+                &stake_history,
+                new_warmup_cooldown_rate_epoch,
+                &partitioned_stake_reward,
+                &rent,
+            )
+            .unwrap();
+        assert_eq!(returned_prev, custom_account);
+        assert_eq!(
+            returned_reward.stake_account.lamports(),
+            custom_starting_lamports + stake_reward + block_reward
+        );
+        let actual_state: StakeStateV2 = returned_reward.stake_account.state().unwrap();
+        assert_eq!(
+            actual_state,
+            StakeStateV2::Stake(custom_meta, new_stake, custom_flags)
+        );
+        assert_eq!(
+            &returned_reward.stake_account.data()[StakeStateV2::size_of()..],
+            &trailing_bytes
+        );
     }
 
     #[test]
@@ -1520,6 +1773,144 @@ mod tests {
                     credits_observed: 1,
                 },
             )),
+        );
+    }
+
+    #[test]
+    fn test_store_stake_accounts_in_partition_compacts_errors() {
+        let (genesis_config, _mint_keypair) = create_genesis_config(1_000_000 * LAMPORTS_PER_SOL);
+        let bank = Bank::new_for_tests(&genesis_config);
+        let rent_exempt_reserve = bank
+            .rent_collector
+            .rent
+            .minimum_balance(StakeStateV2::size_of());
+        let voter_pubkey = Pubkey::new_unique();
+
+        // Span multiple parallel chunks (> 2 * MIN_PARTITION_PAR_CHUNK_LEN) and
+        // multiple lt-hash chunks, with missing accounts at index 0, scattered
+        // across chunks, and at the final index.
+        const NUM_ENTRIES: usize = 80;
+        let mut expected_valid_pubkeys = Vec::new();
+        let mut all_rewards = Vec::with_capacity(NUM_ENTRIES);
+        let mut expected_minted = 0;
+        let mut expected_burned = 0;
+        let mut expected_block_distributed = 0;
+        let mut expected_block_burned = 0;
+
+        for i in 0..NUM_ENTRIES {
+            let is_valid = i != 0 && i != NUM_ENTRIES - 1 && i % 3 != 0;
+            let stake_pubkey = Pubkey::new_unique();
+            let stake_reward = (i as u64 + 1) * 100;
+            let block_reward = (i as u64 + 1) * 10;
+            let starting_stake = 10_000;
+            let new_stake = Stake {
+                delegation: Delegation {
+                    voter_pubkey,
+                    stake: starting_stake + stake_reward,
+                    ..Delegation::default()
+                },
+                credits_observed: 5,
+            };
+            if is_valid {
+                let existing_stake = Stake {
+                    delegation: Delegation {
+                        voter_pubkey,
+                        stake: starting_stake,
+                        ..Delegation::default()
+                    },
+                    credits_observed: 1,
+                };
+                let stake_account = AccountSharedData::new_data_with_space(
+                    rent_exempt_reserve + starting_stake,
+                    &StakeStateV2::Stake(Meta::default(), existing_stake, StakeFlags::default()),
+                    StakeStateV2::size_of(),
+                    &solana_stake_interface::program::id(),
+                )
+                .unwrap();
+                bank.store_account(&stake_pubkey, &stake_account);
+                expected_valid_pubkeys.push(stake_pubkey);
+                expected_minted += stake_reward;
+                expected_block_distributed += block_reward;
+            } else {
+                expected_burned += stake_reward;
+                expected_block_burned += block_reward;
+            }
+            all_rewards.push(Some(PartitionedStakeReward {
+                stake_pubkey,
+                inflation: InflationReward {
+                    stake: new_stake,
+                    stake_reward,
+                    commission_bps: None,
+                },
+                block_reward,
+            }));
+        }
+
+        // Partition 0: mixed valid & error entries across multiple chunks.
+        // Partition 1: all-errors non-empty partition (exercises write_idx == 0).
+        let all_error_start = all_rewards.len();
+        const NUM_ALL_ERRORS: usize = 40;
+        let mut expected_all_error_burned = 0;
+        let mut expected_all_error_block_burned = 0;
+        for i in 0..NUM_ALL_ERRORS {
+            let stake_reward = (i as u64 + 1) * 50;
+            let block_reward = (i as u64 + 1) * 5;
+            expected_all_error_burned += stake_reward;
+            expected_all_error_block_burned += block_reward;
+            all_rewards.push(Some(PartitionedStakeReward {
+                stake_pubkey: Pubkey::new_unique(),
+                inflation: InflationReward {
+                    stake: Stake::default(),
+                    stake_reward,
+                    commission_bps: None,
+                },
+                block_reward,
+            }));
+        }
+
+        let partition_indices = vec![
+            (0..NUM_ENTRIES).collect(),
+            (all_error_start..all_error_start + NUM_ALL_ERRORS).collect(),
+        ];
+        let partition_rewards = StartBlockHeightAndPartitionedRewards {
+            distribution_starting_block_height: bank.block_height(),
+            all_stake_rewards: Arc::new(all_rewards.into_iter().collect()),
+            partition_indices,
+        };
+
+        let results = bank.store_stake_accounts_in_partition(&partition_rewards, 0);
+        assert_eq!(results.stake_reward_lamports_minted, expected_minted);
+        assert_eq!(results.stake_reward_lamports_burned, expected_burned);
+        assert_eq!(
+            results.block_reward_lamports_distributed,
+            expected_block_distributed
+        );
+        assert_eq!(results.block_reward_lamports_burned, expected_block_burned);
+        let actual_pubkeys: Vec<Pubkey> = results
+            .updated_stake_rewards
+            .iter()
+            .map(|r| r.stake_pubkey)
+            .collect();
+        assert_eq!(actual_pubkeys, expected_valid_pubkeys);
+
+        let all_err_results = bank.store_stake_accounts_in_partition(&partition_rewards, 1);
+        assert_eq!(all_err_results.stake_reward_lamports_minted, 0);
+        assert_eq!(
+            all_err_results.stake_reward_lamports_burned,
+            expected_all_error_burned
+        );
+        assert_eq!(all_err_results.block_reward_lamports_distributed, 0);
+        assert_eq!(
+            all_err_results.block_reward_lamports_burned,
+            expected_all_error_block_burned
+        );
+        assert!(all_err_results.updated_stake_rewards.is_empty());
+
+        // Freeze exercises finish_accounts_lt_hash_updates against the compacted prev_accounts.
+        bank.freeze();
+        assert_eq!(
+            *bank.accounts_lt_hash.lock().unwrap(),
+            bank.calculate_accounts_lt_hash_for_tests()
         );
     }
 }

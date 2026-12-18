@@ -52,6 +52,12 @@ const MAX_BYTES_SEEN_ACCOUNTS_FREELIST: usize = 10_000_000;
 /// states in one job per mix direction.
 const OFF_CHAIN_CHUNK_LEN: usize = 16;
 
+/// How previous account versions are obtained for off-chain lt-hash updates.
+pub(in crate::bank) enum PrevAccounts<'a> {
+    Load(Option<&'a ThreadPool>),
+    Preloaded(Vec<AccountSharedData>),
+}
+
 impl Bank {
     /// Enqueues the accounts lt hash updates for `accounts`, which on-chain
     /// events, ie. transaction processing, are about to store.
@@ -138,6 +144,17 @@ impl Bank {
         accounts: &impl StorableAccounts<'a>,
         thread_pool_for_loading_accounts: Option<&ThreadPool>,
     ) {
+        self.enqueue_off_chain_accounts_lt_hash_updates_inner(
+            accounts,
+            PrevAccounts::Load(thread_pool_for_loading_accounts),
+        );
+    }
+
+    pub(in crate::bank) fn enqueue_off_chain_accounts_lt_hash_updates_inner<'a>(
+        &self,
+        accounts: &impl StorableAccounts<'a>,
+        prev_accounts: PrevAccounts<'_>,
+    ) {
         if cfg!(debug_assertions) {
             // if debug assertions are on, we will check for duplicates
             use ahash::HashSetExt as _;
@@ -167,6 +184,10 @@ impl Bank {
             }
         }
 
+        if let PrevAccounts::Preloaded(ref prev_accounts) = prev_accounts {
+            assert_eq!(prev_accounts.len(), accounts.len());
+        }
+
         // Add the prev and curr states of each account to the pending count (the skipped ones
         // are subtracted at the end of `send_chunked()`).
         self.accounts_lt_hash_async_progress
@@ -186,48 +207,75 @@ impl Bank {
             }
         }
 
-        // A closure that does the loading and spawning for one chunk, so code is
-        // shared whether using the thread_pool_for_loading_accounts or not.
-        let bank_accounts = &self.rc.accounts;
         // Each load step should fill whole SIMD batches with its short states.
         debug_assert!(OFF_CHAIN_CHUNK_LEN.is_multiple_of(batch::num_lanes()));
-        let load_then_spawn = |start: usize| {
-            let end = (start + OFF_CHAIN_CHUNK_LEN).min(accounts.len());
-            let updates = (start..end).map(|index| {
-                let address = accounts.pubkey(index);
-                if is_tracked_write[index] {
-                    // We're tracking this write already. We've already enqueued
-                    // its previous and deferred its current to freeze time.
-                    return AccountsLtHashUpdate::new(*address, None, None);
-                }
-                let prev_account = bank_accounts
-                    .load_do_not_populate_read_cache(&self.ancestors, address)
-                    .map(|(account, _slot)| account);
-                let curr_account = accounts.account(index, |account| {
-                    (account.lamports() != 0).then(|| account.take_account())
-                });
-                AccountsLtHashUpdate::new(*address, prev_account, curr_account)
-            });
-            self.accounts_lt_hash_async_progress.send_chunked(
-                &accounts_lt_hash_manager().thread_pool,
-                updates,
-                [OFF_CHAIN_CHUNK_LEN; 2],
-            );
-        };
+        match prev_accounts {
+            PrevAccounts::Load(thread_pool_for_loading_accounts) => {
+                // A closure that does the loading and spawning for one chunk, so code is
+                // shared whether using the thread_pool_for_loading_accounts or not.
+                let bank_accounts = &self.rc.accounts;
+                let load_then_spawn = |start: usize| {
+                    let end = (start + OFF_CHAIN_CHUNK_LEN).min(accounts.len());
+                    let updates = (start..end).map(|index| {
+                        let address = accounts.pubkey(index);
+                        if is_tracked_write[index] {
+                            // We're tracking this write already. We've already enqueued
+                            // its previous and deferred its current to freeze time.
+                            return AccountsLtHashUpdate::new(*address, None, None);
+                        }
+                        let prev_account = bank_accounts
+                            .load_do_not_populate_read_cache(&self.ancestors, address)
+                            .map(|(account, _slot)| account);
+                        let curr_account = accounts.account(index, |account| {
+                            (account.lamports() != 0).then(|| account.take_account())
+                        });
+                        AccountsLtHashUpdate::new(*address, prev_account, curr_account)
+                    });
+                    self.accounts_lt_hash_async_progress.send_chunked(
+                        &accounts_lt_hash_manager().thread_pool,
+                        updates,
+                        [OFF_CHAIN_CHUNK_LEN; 2],
+                    );
+                };
 
-        if let Some(thread_pool_for_loading_accounts) = thread_pool_for_loading_accounts {
-            // The previous version of accounts must be loaded before subsequent account
-            // modifications occur, so ThreadPool::spawn() canot be used here.
-            thread_pool_for_loading_accounts.install(|| {
-                (0..accounts.len())
-                    .into_par_iter()
-                    .step_by(OFF_CHAIN_CHUNK_LEN)
-                    .for_each(load_then_spawn);
-            });
-        } else {
-            (0..accounts.len())
-                .step_by(OFF_CHAIN_CHUNK_LEN)
-                .for_each(load_then_spawn);
+                if let Some(thread_pool_for_loading_accounts) = thread_pool_for_loading_accounts {
+                    // The previous version of accounts must be loaded before subsequent account
+                    // modifications occur, so ThreadPool::spawn() canot be used here.
+                    thread_pool_for_loading_accounts.install(|| {
+                        (0..accounts.len())
+                            .into_par_iter()
+                            .step_by(OFF_CHAIN_CHUNK_LEN)
+                            .for_each(load_then_spawn);
+                    });
+                } else {
+                    (0..accounts.len())
+                        .step_by(OFF_CHAIN_CHUNK_LEN)
+                        .for_each(load_then_spawn);
+                }
+            }
+            PrevAccounts::Preloaded(prev_accounts) => {
+                let updates = (0..accounts.len())
+                    .zip(prev_accounts)
+                    .map(|(index, prev_account)| {
+                        let address = accounts.pubkey(index);
+                        if is_tracked_write[index] {
+                            // We're tracking this write already. We've already enqueued
+                            // its previous and deferred its current to freeze time.
+                            return AccountsLtHashUpdate::new(*address, None, None);
+                        }
+                        let prev_account = (prev_account.lamports() != 0).then_some(prev_account);
+                        let curr_account = accounts.account(index, |account| {
+                            (account.lamports() != 0).then(|| account.take_account())
+                        });
+                        AccountsLtHashUpdate::new(*address, prev_account, curr_account)
+                    });
+                let chunk_lens = [chunk_len(accounts.len()), OFF_CHAIN_CHUNK_LEN];
+                self.accounts_lt_hash_async_progress.send_chunked(
+                    &accounts_lt_hash_manager().thread_pool,
+                    updates,
+                    chunk_lens,
+                );
+            }
         }
     }
 
@@ -1824,5 +1872,88 @@ mod tests {
         assert_eq!(stats.num_containers, 1);
         assert_eq!(stats.capacity_elems, max_capacity);
         assert_eq!(stats.capacity_bytes, max_bytes);
+    }
+
+    #[test]
+    fn test_store_accounts_with_prev_accounts() {
+        let (genesis_config, _mint_keypair) = crate::bank::tests::create_genesis_config(1_000_000);
+        let bank0 = Arc::new(Bank::new_for_tests(&genesis_config));
+        let owner = Pubkey::new_unique();
+
+        // Populate initial accounts in bank0:
+        // - 35 normal accounts to update (crossing OFF_CHAIN_CHUNK_LEN)
+        // - 1 account to close (curr lamports == 0)
+        // - 1 account that will also be written on-chain in bank1 (is_tracked_write == true)
+        let normal_pubkeys: Vec<Pubkey> = (0..35).map(|_| Pubkey::new_unique()).collect();
+        let closed_pubkey = Pubkey::new_unique();
+        let tracked_pubkey = Pubkey::new_unique();
+        let created_pubkey = Pubkey::new_unique();
+
+        for (i, pubkey) in normal_pubkeys.iter().enumerate() {
+            bank0.store_account(
+                pubkey,
+                &AccountSharedData::new_with_data(100 + i as u64, vec![i as u8; 200], &owner),
+            );
+        }
+        bank0.store_account(
+            &closed_pubkey,
+            &AccountSharedData::new_with_data(500, vec![0xCC; 200], &owner),
+        );
+        bank0.store_account(
+            &tracked_pubkey,
+            &AccountSharedData::new_with_data(600, vec![0xDD; 200], &owner),
+        );
+        bank0.freeze();
+
+        let leader = *bank0.leader();
+        let bank1 = Bank::new_from_parent(bank0, leader, 1);
+
+        // Simulate an on-chain write to `tracked_pubkey` first so `is_tracked_write` is true.
+        let tracked_mid = AccountSharedData::new_with_data(650, vec![0xDE; 200], &owner);
+        let tracked_storable = (bank1.slot(), &[(&tracked_pubkey, &tracked_mid)][..]);
+        bank1.enqueue_on_chain_accounts_lt_hash_updates(&tracked_storable);
+        bank1.rc.accounts.store_accounts(
+            tracked_storable,
+            bank1.bank_id(),
+            None,
+            &bank1.ancestors,
+        );
+
+        // Empty preloaded batch must be a no-op and not hang finish().
+        let empty_accounts: Vec<(Pubkey, AccountSharedData)> = Vec::new();
+        bank1.store_accounts_with_prev_accounts((bank1.slot(), &empty_accounts[..]), Vec::new());
+
+        let mut curr_accounts = Vec::new();
+        let mut prev_accounts = Vec::new();
+        for (i, pubkey) in normal_pubkeys.iter().enumerate() {
+            prev_accounts.push(bank1.get_account(pubkey).unwrap());
+            curr_accounts.push((
+                *pubkey,
+                AccountSharedData::new_with_data(200 + i as u64, vec![(i + 1) as u8; 200], &owner),
+            ));
+        }
+        // Closed account (curr lamports == 0).
+        prev_accounts.push(bank1.get_account(&closed_pubkey).unwrap());
+        curr_accounts.push((closed_pubkey, AccountSharedData::empty(0, &owner)));
+        // Newly created account (prev lamports == 0).
+        prev_accounts.push(AccountSharedData::empty(0, &owner));
+        curr_accounts.push((
+            created_pubkey,
+            AccountSharedData::new_with_data(777, vec![0xEE; 200], &owner),
+        ));
+        // Already-tracked on-chain write updated again off-chain.
+        prev_accounts.push(tracked_mid);
+        curr_accounts.push((
+            tracked_pubkey,
+            AccountSharedData::new_with_data(700, vec![0xDF; 200], &owner),
+        ));
+
+        bank1.store_accounts_with_prev_accounts((bank1.slot(), &curr_accounts[..]), prev_accounts);
+
+        bank1.freeze();
+        assert_eq!(
+            *bank1.accounts_lt_hash.lock().unwrap(),
+            bank1.calculate_accounts_lt_hash_for_tests()
+        );
     }
 }
